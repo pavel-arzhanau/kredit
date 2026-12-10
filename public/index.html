@@ -205,6 +205,8 @@ const DEFAULT_SETTINGS = {
   paymentDay: 4,
   dueRule: "lastBusinessDay",
   firstInterestStart: "2026-12-06",
+  // Выписка после досрочки: проценты с 6 ноября. 4 и 5 ноября в сумме 1 352,97 нет.
+  factInterestStart: "2026-11-06",
   smsStart: "2026-12-01",
   rate1: 10.9,
   rate2: 15,
@@ -454,6 +456,7 @@ function contractFrom(s) {
     paymentDay: s.paymentDay,
     dueRule: s.dueRule,
     firstInterestStart,
+    factInterestStart: parseISO(DEFAULT_SETTINGS.factInterestStart) || firstInterestStart,
     smsStart: parseISO(s.smsStart) || firstInterestStart,
     rate1: Math.round(s.rate1 * 100),
     rate2: Math.round(s.rate2 * 100),
@@ -514,6 +517,308 @@ function simulateItems(c, items) {
     events.push({ date: item.date, balance: state.balance, cumInterest: state.cumInterest });
   }
   return { state, rows, events };
+}
+
+/** Следующий последний рабочий день строго после `from`. Проценты периода кончаются в этот день, не включая его. */
+function nextClose(from) {
+  let y = from.y;
+  let m = from.m;
+  for (let i = 0; i < 6; i++) {
+    const end = lastBusinessDay(y, m);
+    if (cmp(end, from) > 0) return end;
+    const n = addMonths({ y, m, d: 1 }, 1);
+    y = n.y;
+    m = n.m;
+  }
+  return addMonths(from, 1);
+}
+function balanceOn(timeline, date) {
+  let bal = timeline[0].balance;
+  for (const e of timeline) {
+    if (cmp(e.date, date) <= 0) bal = e.balance;
+    else break;
+  }
+  return bal;
+}
+function putBalance(timeline, date, balance) {
+  const last = timeline[timeline.length - 1];
+  if (cmp(last.date, date) === 0) last.balance = balance;
+  else timeline.push({ date, balance });
+}
+/** Проценты за [from, to) по утреннему остатку. Один раз округляется каждый кусок с постоянной ставкой. */
+function interestKop(c, timeline, from, to) {
+  if (cmp(to, from) <= 0) return 0;
+  const points = [from];
+  if (cmp(c.rateChange, from) > 0 && cmp(c.rateChange, to) < 0) points.push(c.rateChange);
+  for (const e of timeline) {
+    if (cmp(e.date, from) > 0 && cmp(e.date, to) < 0) points.push(e.date);
+  }
+  points.push(to);
+  points.sort(cmp);
+  const marks = [];
+  for (const p of points) {
+    if (!marks.length || cmp(marks[marks.length - 1], p) !== 0) marks.push(p);
+  }
+  let total = 0;
+  let rate = null;
+  let units = 0;
+  function flush() {
+    if (rate == null || units === 0) return;
+    total += Math.round(units / (10000 * c.yearBase));
+    units = 0;
+  }
+  for (let i = 0; i < marks.length - 1; i++) {
+    const a = marks[i];
+    const b = marks[i + 1];
+    const days = daysBetween(a, b);
+    if (days <= 0) continue;
+    const piece = cmp(a, c.rateChange) < 0 ? c.rate1 : c.rate2;
+    if (rate !== piece) {
+      flush();
+      rate = piece;
+    }
+    units += balanceOn(timeline, a) * piece * days;
+  }
+  flush();
+  return total;
+}
+function closeInterest(c, book, date) {
+  while (true) {
+    const end = nextClose(book.accruedFrom);
+    if (cmp(end, date) >= 0) break;
+    book.unpaid += interestKop(c, book.timeline, book.accruedFrom, end);
+    book.accruedFrom = end;
+  }
+}
+/** Период, который гасится платежом в эту дату: он закрылся в предыдущий последний рабочий день. */
+function billPeriod(c, payDate) {
+  let to = null;
+  let cursor = c.factInterestStart;
+  while (true) {
+    const end = nextClose(cursor);
+    if (cmp(end, payDate) >= 0) break;
+    to = end;
+    cursor = end;
+  }
+  if (!to) return null;
+  let from = c.factInterestStart;
+  cursor = c.factInterestStart;
+  while (true) {
+    const end = nextClose(cursor);
+    if (cmp(end, to) >= 0) break;
+    from = end;
+    cursor = end;
+  }
+  if (cmp(to, from) <= 0) return null;
+  return { from, to };
+}
+function billFor(c, timeline, payDate) {
+  const period = billPeriod(c, payDate);
+  if (!period) return { kop: 0, days: 0, from: payDate, to: payDate };
+  return {
+    kop: interestKop(c, timeline, period.from, period.to),
+    days: daysBetween(period.from, period.to),
+    from: period.from,
+    to: period.to,
+  };
+}
+function emptyBank(c) {
+  return {
+    timeline: [{ date: c.start, balance: c.amountKop }],
+    balance: c.amountKop,
+    unpaid: 0,
+    accruedFrom: c.factInterestStart,
+    cumInterest: 0,
+    cumPaid: 0,
+    cumSms: 0,
+    date: c.start,
+    smsMonths: new Set(),
+  };
+}
+/**
+ * Факт как в выписке. Досрочный взнос гасит долг со следующего дня.
+ * Уже закрытые проценты гасит только платёж ровно на их сумму.
+ */
+function simulateBank(c, items, asOf) {
+  const book = emptyBank(c);
+  const events = [{ date: c.start, balance: c.amountKop, cumInterest: 0 }];
+  const rows = [];
+  const sorted = items.slice().sort((a, b) => cmp(a.date, b.date) || String(a.id).localeCompare(String(b.id)));
+  for (const item of sorted) {
+    if (cmp(item.date, c.start) < 0) continue;
+    if (book.balance <= 0 && book.unpaid <= 0) {
+      rows.push({ ...item, applied: 0, unapplied: item.amountKop, balance: 0, interest: 0, toInterest: 0, toPrincipal: 0, sms: 0, skipped: true });
+      continue;
+    }
+    closeInterest(c, book, item.date);
+    const asked = Math.max(0, item.smsKop || 0);
+    const gross = Math.max(0, item.amountKop || 0);
+    const sms = item.smsFromGross ? Math.min(asked, gross) : asked;
+    const loan = Math.max(0, (item.smsFromGross ? gross - sms : gross));
+    let toInterest = 0;
+    let toPrincipal = 0;
+    if (book.unpaid > 0 && loan === book.unpaid) {
+      toInterest = loan;
+      book.unpaid -= loan;
+      book.cumInterest += loan;
+    } else {
+      toPrincipal = Math.min(loan, book.balance);
+      book.balance -= toPrincipal;
+      if (toPrincipal > 0) putBalance(book.timeline, addDays(item.date, 1), book.balance);
+    }
+    book.cumPaid += toInterest + toPrincipal;
+    book.cumSms += sms;
+    if (sms) book.smsMonths.add(item.date.y + "-" + pad(item.date.m));
+    book.date = item.date;
+    const row = {
+      ...item,
+      interest: toInterest,
+      toInterest,
+      toPrincipal,
+      sms,
+      applied: toInterest + toPrincipal,
+      unapplied: loan - toInterest - toPrincipal,
+      balance: book.balance,
+      cumInterest: book.cumInterest,
+    };
+    rows.push(row);
+    events.push({ date: toPrincipal > 0 ? addDays(item.date, 1) : item.date, balance: book.balance, cumInterest: book.cumInterest });
+  }
+  let horizon = asOf || null;
+  if (sorted.length) {
+    const last = sorted[sorted.length - 1].date;
+    if (!horizon || cmp(last, horizon) > 0) horizon = last;
+  }
+  if (horizon) closeInterest(c, book, horizon);
+  return {
+    state: {
+      balance: book.balance,
+      date: book.date,
+      unpaid: book.unpaid,
+      accruedFrom: book.accruedFrom,
+      cumInterest: book.cumInterest,
+      cumPaid: book.cumPaid,
+      cumSms: book.cumSms,
+    },
+    rows,
+    events,
+    timeline: book.timeline,
+    smsMonths: book.smsMonths,
+  };
+}
+function openInterest(c, sim, today) {
+  const from = sim.state.accruedFrom;
+  if (cmp(today, from) <= 0) return sim.state.unpaid;
+  return sim.state.unpaid + interestKop(c, sim.timeline, from, today);
+}
+function quotePayment(c, sim, date, amountKop) {
+  let unpaid = sim.state.unpaid;
+  let accruedFrom = sim.state.accruedFrom;
+  let balance = sim.state.balance;
+  const started = accruedFrom;
+  while (true) {
+    const end = nextClose(accruedFrom);
+    if (cmp(end, date) >= 0) break;
+    unpaid += interestKop(c, sim.timeline, accruedFrom, end);
+    accruedFrom = end;
+  }
+  const interest = unpaid;
+  let sms = 0;
+  const key = date.y + "-" + pad(date.m);
+  if (c.smsKop && cmp(date, c.smsStart) >= 0 && !sim.smsMonths.has(key)) sms = c.smsKop;
+  let loan = amountKop;
+  if (loan > balance + unpaid) loan = balance + unpaid;
+  const toInterest = Math.min(loan, unpaid);
+  let toPrincipal = loan - toInterest;
+  if (toPrincipal > balance) toPrincipal = balance;
+  balance -= toPrincipal;
+  return {
+    interest,
+    toInterest,
+    toPrincipal,
+    balance,
+    sms,
+    charged: toInterest + toPrincipal + sms,
+    days: Math.max(0, daysBetween(started, accruedFrom)),
+    stuck: toPrincipal <= 0 && balance > 0,
+  };
+}
+function projectBank(c, sim) {
+  const timeline = sim.timeline.map((e) => ({ date: e.date, balance: e.balance }));
+  const smsMonths = new Set(sim.smsMonths);
+  const book = {
+    timeline,
+    balance: sim.state.balance,
+    unpaid: sim.state.unpaid,
+    accruedFrom: sim.state.accruedFrom,
+    cumInterest: sim.state.cumInterest,
+    cumPaid: sim.state.cumPaid,
+    cumSms: sim.state.cumSms,
+    date: sim.state.date,
+    smsMonths,
+  };
+  const rows = [];
+  const events = [];
+  let stuck = false;
+  for (let guard = 0; (book.balance > 0 || book.unpaid > 0) && guard < c.termMonths + 60; guard++) {
+    const due = nextDue(c, book.date);
+    if (!due) { stuck = true; break; }
+    const before = book.balance;
+    closeInterest(c, book, due.date);
+    const interest = book.unpaid;
+    let sms = 0;
+    const key = due.date.y + "-" + pad(due.date.m);
+    if (c.smsKop && cmp(due.date, c.smsStart) >= 0 && !smsMonths.has(key)) {
+      sms = c.smsKop;
+      smsMonths.add(key);
+    }
+    let loan = c.monthlyKop;
+    if (loan > book.balance + book.unpaid) loan = book.balance + book.unpaid;
+    const toInterest = Math.min(loan, book.unpaid);
+    let toPrincipal = loan - toInterest;
+    if (toPrincipal > book.balance) toPrincipal = book.balance;
+    book.unpaid -= toInterest;
+    book.cumInterest += toInterest;
+    book.cumPaid += toInterest + toPrincipal;
+    book.cumSms += sms;
+    book.balance -= toPrincipal;
+    if (toPrincipal > 0) putBalance(timeline, addDays(due.date, 1), book.balance);
+    book.date = due.date;
+    rows.push({
+      date: due.date,
+      n: due.n,
+      interest: toInterest,
+      toInterest,
+      toPrincipal,
+      balance: book.balance,
+      sms,
+      charged: toInterest + toPrincipal + sms,
+      applied: toInterest + toPrincipal,
+      stuck: toPrincipal <= 0 && book.balance > 0,
+    });
+    events.push({
+      date: toPrincipal > 0 ? addDays(due.date, 1) : due.date,
+      balance: book.balance,
+      cumInterest: book.cumInterest,
+    });
+    if (toPrincipal <= 0 && book.balance > 0 && book.balance >= before) { stuck = true; break; }
+  }
+  return {
+    state: {
+      balance: book.balance,
+      date: book.date,
+      unpaid: book.unpaid,
+      accruedFrom: book.accruedFrom,
+      cumInterest: book.cumInterest,
+      cumPaid: book.cumPaid,
+      cumSms: book.cumSms,
+    },
+    rows,
+    events,
+    stuck,
+    timeline,
+    smsMonths,
+  };
 }
 function withMonthlySms(c, payments) {
   const billed = new Set();
@@ -875,10 +1180,13 @@ function render() {
     kind: "fact",
   })));
   const pastItems = journalItems.filter((p) => cmp(p.date, today) <= 0);
-  const past = simulateItems(c, pastItems);
-  const accrued = cmp(today, past.state.date) > 0 ? accrue(c, past.state.balance, past.state.date, today) : 0;
-  const forward = projectForward(c, simulateItems(c, journalItems).state);
-  const journalSim = simulateItems(c, journalItems);
+  const useBank = journalItems.length > 0;
+  const past = useBank ? simulateBank(c, pastItems, today) : simulateItems(c, pastItems);
+  const accrued = useBank
+    ? openInterest(c, past, today)
+    : (cmp(today, past.state.date) > 0 ? accrue(c, past.state.balance, past.state.date, today) : 0);
+  const journalSim = useBank ? simulateBank(c, journalItems, today) : simulateItems(c, journalItems);
+  const forward = useBank ? projectBank(c, journalSim) : projectForward(c, journalSim.state);
   const realEvents = journalSim.events.concat(forward.events);
   const diverges = journalItems.length > 0 && !samePath(plan.events, realEvents);
   const planEnd = plan.rows.length ? plan.rows[plan.rows.length - 1].date : c.start;
@@ -1015,7 +1323,7 @@ function render() {
   if (past.state.balance <= 0) {
     nextHost.innerHTML = "<strong>Основной долг по журналу погашен.</strong>";
   } else if (missed.length) {
-    const preview = previewPayment(c, past.state, today);
+    const preview = useBank ? quotePayment(c, past, today, c.monthlyKop) : previewPayment(c, past.state, today);
     const debitText = money(c.monthlyKop + preview.sms);
     const extra = preview.stuck
       ? ` Платежа ${monthlyText} BYN в кредит не хватает на проценты ${money(preview.interest)} BYN.`
@@ -1040,7 +1348,7 @@ function render() {
       nextHost.innerHTML = `<strong>На ${esc(longDate(due.date))} в журнале ${esc(money(sum))} BYN</strong> (${when}). ` +
         `Остаток после этой записи — ${esc(money(after ? after.balance : 0))} BYN.`;
     } else {
-      const preview = previewPayment(c, past.state, due.date);
+      const preview = useBank ? quotePayment(c, past, due.date, c.monthlyKop) : previewPayment(c, past.state, due.date);
       const days = daysBetween(today, due.date);
       const when = days === 0 ? "сегодня" : `через ${days} ${plural(days, "день", "дня", "дней")}`;
       const extra = preview.stuck
@@ -1185,16 +1493,19 @@ function render() {
     ].filter(Boolean),
   });
 
-  renderJournal(journalItems);
-  renderTable(c, plan, journalItems, today);
+  renderJournal(journalItems, journalSim.rows);
+  renderTable(c, plan, journalItems, today, journalSim, forward.timeline);
   document.getElementById("table-note").textContent = plan.rows.length
     ? `Обязательная доля основного долга после отсрочки — ${money(c.installmentKop)} BYN в месяц, без пересчёта после досрочки. «Досрочно» — насколько план гасит долг быстрее этой доли.` +
-      (c.smsKop ? ` Колонка «Платёж» — списание со счёта, вместе с СМС ${money(c.smsKop)} BYN.` : "")
+      (c.smsKop ? ` Колонка «Платёж» — списание со счёта, вместе с СМС ${money(c.smsKop)} BYN.` : "") +
+      (journalItems.length ? ` «Проценты» при заполненном журнале — факт к уплате в этом месяце, строкой ниже исходный план.` : "")
     : "";
   document.getElementById("assumptions").innerHTML =
     `<p>Даты платежей — ${c.dueRule === "lastBusinessDay" ? "последний рабочий день каждого месяца, как в выданном банком графике" : "фиксированное число каждого месяца"}. ` +
-    `Первый процентный период начинается ${esc(longDate(c.firstInterestStart))}: так первый платёж совпадает с суммой ${esc(money(149315))} BYN из банковской таблицы. ` +
-    `Дальше проценты: остаток × ставка × фактические дни / ${c.yearBase}. ` +
+    `Бумажный план без досрочки считает первый период с ${esc(longDate(c.firstInterestStart))} по первый платёж: так выходит ${esc(money(149315))} BYN. ` +
+    `Факт после досрочки считает иначе: проценты с ${esc(longDate(c.factInterestStart))} до каждого последнего рабочего дня месяца, по остатку на утро. Взнос уменьшает долг со следующего дня, сумма периода округляется один раз. ` +
+    `Платёж ровно на уже закрытые проценты гасит их и не уменьшает долг. ` +
+    `Дальше ставка × фактические дни / ${c.yearBase}. ` +
     `Ставка ${esc(formatPercent(c.rate1))} действует ${c.preferentialDays} дней, с ${esc(longDate(c.rateChange))} — ${esc(formatPercent(c.rate2))}. ` +
     `Високосный год на базу ${c.yearBase} не влияет. Копейки округляются по каждому отрезку ставки.</p>` +
     (c.smsKop
@@ -1220,7 +1531,8 @@ function inPeriod(date, row, isFirst) {
   if (isFirst) return cmp(date, row.from) >= 0 && cmp(date, row.date) <= 0;
   return cmp(date, row.from) > 0 && cmp(date, row.date) <= 0;
 }
-function renderJournal(items) {
+function renderJournal(items, simRows) {
+  const byId = new Map((simRows || []).filter((r) => r.id).map((r) => [r.id, r]));
   const list = document.getElementById("journal");
   list.replaceChildren();
   if (!items.length) {
@@ -1247,11 +1559,24 @@ function renderJournal(items) {
     const amt = document.createElement("div");
     amt.className = "amt";
     amt.textContent = money(p.amountKop) + " BYN";
+    const split = byId.get(p.id);
     if (p.smsKop) {
       const fee = document.createElement("div");
       fee.className = "subn";
       fee.textContent = "СМС " + money(p.smsKop);
       amt.appendChild(fee);
+    }
+    if (split && split.toInterest > 0) {
+      const part = document.createElement("div");
+      part.className = "subn";
+      part.textContent = "проценты " + money(split.toInterest);
+      amt.appendChild(part);
+    }
+    if (split && split.toPrincipal > 0) {
+      const part = document.createElement("div");
+      part.className = "subn";
+      part.textContent = "в долг " + money(split.toPrincipal);
+      amt.appendChild(part);
     }
     const note = document.createElement("div");
     note.className = "muted";
@@ -1262,12 +1587,13 @@ function renderJournal(items) {
     list.appendChild(li);
   }
 }
-function renderTable(c, plan, journalItems, today) {
-  const events = simulateItems(c, journalItems).events;
-  const lastPay = journalItems.length ? journalItems[journalItems.length - 1].date : null;
+function renderTable(c, plan, journalItems, today, bankSim, billTimeline) {
+  const events = bankSim ? bankSim.events : simulateBank(c, journalItems, today).events;
+  const timeline = billTimeline || (bankSim ? bankSim.timeline : events);
+  const useFact = journalItems.length > 0;
   let html = `<table><thead><tr>
     <th>Дата</th><th class="n">Дней</th><th>Ставка</th>
-    <th class="n" title="Проценты за период">Проценты</th>
+    <th class="n" title="Проценты за период. С журналом это факт к уплате, подписью — план">Проценты</th>
     <th class="n" title="Сколько из планового платежа гасит долг">В долг</th>
     <th class="n">Платёж</th>
     <th class="n">Остаток</th>
@@ -1298,11 +1624,18 @@ function renderTable(c, plan, journalItems, today) {
         : "";
     const grace = row.grace ? `<span class="subn">отсрочка</span>` : "";
     const rateMark = row.rates.d1 && row.rates.d2 ? `<span class="subn">смена ставки</span>` : "";
+    const bill = useFact ? billFor(c, timeline, row.date) : null;
+    const daysCell = bill
+      ? `${bill.days}${bill.days !== row.days ? `<span class="subn">план ${row.days}</span>` : ""}`
+      : String(row.days);
+    const interestCell = bill
+      ? `${esc(money(bill.kop))}${bill.kop !== row.interest ? `<span class="subn">план ${esc(money(row.interest))}</span>` : ""}`
+      : esc(money(row.interest));
     html += `<tr class="${classes.join(" ")}">
       <td>${esc(shortDate(row.date))}${grace}</td>
-      <td class="n">${row.days}</td>
+      <td class="n">${daysCell}</td>
       <td>${esc(row.rateLabel)}${rateMark}</td>
-      <td class="n">${esc(money(row.interest))}</td>
+      <td class="n">${interestCell}</td>
       <td class="n">${esc(money(row.toPrincipal))}${early}</td>
       <td class="n">${esc(money(row.applied + row.sms))}${row.sms ? `<span class="subn">СМС ${esc(money(row.sms))}</span>` : ""}</td>
       <td class="n">${esc(money(row.balance))}</td>
